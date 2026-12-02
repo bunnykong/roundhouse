@@ -405,6 +405,10 @@ mod params_wrapper;
 mod stdlib_rnp_contract;
 #[path = "emit_and_run/stdlib_rnp.rs"]
 mod stdlib_rnp;
+#[path = "support/stdlib_constants.rs"]
+mod stdlib_constants_contract;
+#[path = "emit_and_run/stdlib_constants.rs"]
+mod stdlib_constants;
 #[path = "support/erb_template.rs"]
 mod erb_template_contract;
 #[path = "support/bare_permit.rs"]

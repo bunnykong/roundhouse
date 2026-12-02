@@ -402,6 +402,10 @@ fn custom_data_factories_run_natively() {
 mod stdlib_rnp_contract;
 #[path = "spinel_toolchain/stdlib_rnp.rs"]
 mod stdlib_rnp;
+#[path = "support/stdlib_constants.rs"]
+mod stdlib_constants_contract;
+#[path = "spinel_toolchain/stdlib_constants.rs"]
+mod stdlib_constants;
 #[path = "support/representable_decorator.rs"]
 mod representable_decorator;
 #[path = "spinel_toolchain/representable.rs"]

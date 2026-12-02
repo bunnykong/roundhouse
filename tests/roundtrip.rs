@@ -170,6 +170,7 @@ fn tiny_blog_round_trips() {
         models: vec![post_model],
         library_classes: vec![],
         native_library_keywords: false,
+        spinel_stdlib: false,
         native_data_super_keywords: false,
         pins_unresolved_params: false,
         file_programs: vec![],

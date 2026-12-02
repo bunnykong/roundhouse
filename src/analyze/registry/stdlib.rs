@@ -1893,6 +1893,22 @@ fn register_application_surface(rails_cls: &mut ClassInfo, classes: &mut HashMap
     classes.entry(ClassId(Symbol::from("ActiveSupport::MessageEncryptor"))).or_default().is_module = true;
 }
 
+/// On the spinel target (`App::spinel_stdlib`), `when Net::HTTPNotFound` and `res.is_a?(Net::HTTPCreated)`: spinel's
+/// `packages/net` defines the response family under CRuby's parents, so a response narrowed to one still answers
+/// `Net::HTTPResponse`'s readers. Every other target keeps main's refusal.
+pub(in crate::analyze) fn register_spinel_stdlib(classes: &mut HashMap<ClassId, ClassInfo>) {
+    for (response, parent) in [
+        ("Net::HTTPInformation", "Net::HTTPResponse"), ("Net::HTTPSuccess", "Net::HTTPResponse"),
+        ("Net::HTTPRedirection", "Net::HTTPResponse"), ("Net::HTTPClientError", "Net::HTTPResponse"),
+        ("Net::HTTPOK", "Net::HTTPSuccess"), ("Net::HTTPCreated", "Net::HTTPSuccess"),
+        ("Net::HTTPUnauthorized", "Net::HTTPClientError"), ("Net::HTTPForbidden", "Net::HTTPClientError"),
+        ("Net::HTTPNotFound", "Net::HTTPClientError"), ("Net::HTTPConflict", "Net::HTTPClientError"),
+        ("Net::HTTPGone", "Net::HTTPClientError"),
+    ] {
+        classes.entry(ClassId(Symbol::from(response))).or_default().parent = Some(ClassId(Symbol::from(parent)));
+    }
+}
+
 fn register_stdlib_class(
     classes: &mut HashMap<ClassId, ClassInfo>,
     name: &str,

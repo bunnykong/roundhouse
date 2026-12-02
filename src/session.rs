@@ -116,6 +116,8 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
             }
         }
     }
+    // Spinel's own target only: Futamura lowers a copy as `ruby` and must keep main's answer there.
+    app.spinel_stdlib = target == crate::build_target::BuildTarget::Spinel;
     if target.stores_array_columns() {
         crate::lower::array_columns::store_arrays(app);
     }

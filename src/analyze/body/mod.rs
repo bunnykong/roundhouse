@@ -591,6 +591,8 @@ pub struct BodyTyper<'a> {
     module_self_types: Option<&'a HashMap<ClassId, (ClassId, Ty)>>,
     materialized_associations: Option<&'a crate::det::HashSet<Symbol>>,
     const_resolver: Option<std::sync::Arc<ConstResolver>>,
+    /// The target is spinel (`App::spinel_stdlib`).
+    spinel_stdlib: bool,
     typed_constants: Option<&'a IdentityHashMap<DeclarationId, Ty>>,
     data_factories: Option<&'a HashMap<crate::span::Span, Ty>>,
     class_factories: Option<&'a HashMap<crate::span::Span, Ty>>,
@@ -853,6 +855,7 @@ impl<'a> BodyTyper<'a> {
             module_self_types: None,
             materialized_associations: None,
             const_resolver: None,
+            spinel_stdlib: false,
             typed_constants: None,
             data_factories: None,
             class_factories: None,
@@ -1015,6 +1018,11 @@ impl<'a> BodyTyper<'a> {
     /// Share the analyzer's immutable source index across typing passes.
     pub(crate) fn with_const_resolver(mut self, resolver: std::sync::Arc<ConstResolver>) -> Self {
         self.const_resolver = Some(resolver);
+        self
+    }
+
+    pub(crate) fn with_spinel_stdlib(mut self, spinel_stdlib: bool) -> Self {
+        self.spinel_stdlib = spinel_stdlib;
         self
     }
 
@@ -1871,6 +1879,25 @@ impl<'a> BodyTyper<'a> {
     /// A bare constant Rubydex leaves unanswered where the class mixes in more than one module (`LIMIT` from
     /// `include RateConcept` beside `include PriceConcept`; one alone resolves): Ruby's ancestor lookup, the class,
     /// its modules (the last included first), then its superclass and on, among the app's declarations. Removable once Shopify/rubydex#1106 is fixed.
+    /// A stdlib value spinel answers as CRuby does (`App::spinel_stdlib`), unless a namespace the reference is read in
+    /// (or one of its ancestors) defines the path's first name: Ruby finds `Item::Process` first and raises NameError.
+    fn spinel_stdlib_value(&self, path: &[Symbol], ctx: &Ctx) -> Option<Ty> {
+        let ty = self.spinel_stdlib.then(|| const_resolution::spinel_stdlib_value_type(written_class_id(path).0.as_str())).flatten()?;
+        let id = match ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref()) {
+            Some(Ty::Class { id, args }) if id.0.as_str() == "Class" => match args.first() { Some(Ty::Class { id, .. }) => id, _ => return Some(ty) },
+            Some(Ty::Class { id, .. }) => id,
+            _ => return Some(ty),
+        };
+        // A rooted name (`::Process::WNOHANG`) starts at the top level.
+        let Some(head) = path.first().map(Symbol::as_str).filter(|head| !head.is_empty()) else { return Some(ty) };
+        let mut scopes: Vec<&str> = std::iter::successors(Some(id.0.as_str()), |s| s.rsplit_once("::").map(|(outer, _)| outer)).collect();
+        let ancestors: Vec<ClassId> = std::iter::successors(self.classes().get(id).and_then(|c| c.parent.clone()), |p| self.classes().get(p).and_then(|c| c.parent.clone())).take(32).collect();
+        scopes.extend(ancestors.iter().map(|p| p.0.as_str()));
+        let declared = |name: String| self.classes().contains_key(&ClassId(Symbol::from(name.as_str())))
+            || self.const_resolver.as_ref().is_some_and(|resolver| resolver.has_source_namespace(&name));
+        (!scopes.iter().any(|scope| declared(format!("{scope}::{head}")))).then_some(ty)
+    }
+
     fn mixed_in_constant(&self, path: &mut Vec<Symbol>, ctx: &Ctx, decisions: u64) -> Option<Ty> {
         // Not from `class << self`: Ruby looks a bare name up through the singleton class there, a NameError the
         // caller keeps.
@@ -2189,7 +2216,9 @@ impl<'a> BodyTyper<'a> {
                     }
                     // An unresolved source reference may still name an
                     // exact modeled external class (for example Time).
-                    Some(None) => self.mixed_in_constant(path, ctx, expr.decisions).unwrap_or_else(|| exact_modeled_class(path)),
+                    Some(None) => self.mixed_in_constant(path, ctx, expr.decisions)
+                        .or_else(|| self.spinel_stdlib_value(path, ctx))
+                        .unwrap_or_else(|| exact_modeled_class(path)),
                     // A borrowed span is not evidence of a written constant
                     // only when the producer marked its generated origin.
                     None if indexed_source

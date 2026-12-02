@@ -325,6 +325,19 @@ pub(crate) fn platform_constant_type(name: &str) -> Option<Ty> {
     PLATFORM_CONSTANTS.contains(&name.trim_start_matches("::")).then_some(Ty::Int)
 }
 
+/// Values spinel answers as CRuby does (`App::spinel_stdlib`), read where the core RBS leaves the reference unresolved
+/// (tests/support/stdlib_constants.rs). Only values a call merely passes on: not `File::FNM_DOTMATCH`, whose
+/// `Dir.glob(patterns, flags, base:)` spinel does not run, nor `Encoding::ASCII`, whose `encode` answers UTF-8 there.
+const SPINEL_STDLIB_VALUES: &[(&str, fn() -> Ty)] = &[
+    ("Process::WNOHANG", || Ty::Int),
+    ("Socket::SHUT_RDWR", || Ty::Int),
+    ("URI::MailTo::EMAIL_REGEXP", || Ty::Class { id: ClassId(Symbol::from("Regexp")), args: vec![].into() }),
+];
+
+pub(crate) fn spinel_stdlib_value_type(name: &str) -> Option<Ty> {
+    SPINEL_STDLIB_VALUES.iter().find(|(owner_name, _)| *owner_name == name).map(|(_, ty)| ty())
+}
+
 /// The value contract contributed by a constant declared in `core_rbs()`.
 fn core_value_type(name: &str) -> Option<Ty> {
     if name.trim_start_matches("Object::") == "ENV" {
