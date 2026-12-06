@@ -248,6 +248,7 @@ fn ingest_route_file_in_frame(
         url_protocols: RefCell::new(Vec::new()),
         mount_scope_depth: Cell::new(0),
         scope_controller: RefCell::new(None),
+        scope_constraints: RefCell::new(Some(Vec::new())),
         mounted_engines: RefCell::new(HashSet::default()),
         mounted_rack_apps: RefCell::new(HashSet::default()),
         strict: false,
@@ -391,6 +392,8 @@ fn is_app_route_block(call: &ruby_prism::CallNode<'_>, methods: &[&str]) -> bool
     !is_engine
 }
 
+/// Inherited `scope`/`constraints` frames (`None` = all keys masked; tuple flag = `constraints(...) do` block frame).
+type ScopeConstraints = Option<Vec<(bool, IndexMap<Symbol, Option<String>>)>>;
 /// What the DSL walk carries besides the syntax in front of it.
 struct Ctx<'a> {
     draws: &'a HashMap<String, (Vec<u8>, String)>,
@@ -425,6 +428,7 @@ struct Ctx<'a> {
     /// `controller :x do`: a verb route with no `to:` and no controller of
     /// its own dispatches to it (Rails' scope default).
     scope_controller: RefCell<Option<String>>,
+    scope_constraints: RefCell<ScopeConstraints>,
     /// One route set cannot mount the same engine class more than once
     /// in this supported slice: Rails route helper proxies are mount-specific.
     mounted_engines: RefCell<HashSet<String>>,
@@ -452,6 +456,32 @@ impl Ctx<'_> {
         let result = walk();
         self.mount_scope_depth.set(previous);
         result
+    }
+
+    fn with_scope_constraints<T>(&self, next: ScopeConstraints, walk: impl FnOnce() -> T) -> T {
+        let previous = self.scope_constraints.replace(next);
+        let result = walk();
+        *self.scope_constraints.borrow_mut() = previous;
+        result
+    }
+    fn push_scope_constraints<T>(&self, is_block: bool, frame: Option<IndexMap<Symbol, Option<String>>>, walk: impl FnOnce() -> T) -> T {
+        let Some(mut frame) = frame else { return self.with_scope_constraints(None, walk); };
+        if frame.is_empty() { return walk(); }
+        let Some(mut next) = self.scope_constraints.borrow().clone() else { return walk(); };
+        if !is_block { for (k, v) in &mut frame { if next.iter().any(|(_, m)| m.contains_key(k)) { *v = None; } } }
+        next.push((is_block, frame));
+        self.with_scope_constraints(Some(next), walk)
+    }
+    fn apply_scope_constraints(&self, mut out: IndexMap<Symbol, String>, skip: &HashSet<Symbol>) -> IndexMap<Symbol, String> {
+        let Some(frames) = &*self.scope_constraints.borrow() else { return out; };
+        let mut seen = skip.clone();
+        for (is_block, frame) in frames.iter().rev() {
+            for (k, v) in frame {
+                let fresh = seen.insert(k.clone());
+                if (*is_block || fresh) && let Some(rx) = v { out.entry(k.clone()).or_insert_with(|| rx.clone()); }
+            }
+        }
+        out
     }
 }
 
@@ -847,6 +877,7 @@ fn walk_engine_body(body: Node<'_>, file: &str) -> IngestResult<EngineWalk> {
         url_protocols: RefCell::new(Vec::new()),
         mount_scope_depth: Cell::new(1),
         scope_controller: RefCell::new(None),
+        scope_constraints: RefCell::new(Some(Vec::new())),
         mounted_engines: RefCell::new(HashSet::default()),
         mounted_rack_apps: RefCell::new(HashSet::default()),
         strict: true,
@@ -1461,9 +1492,13 @@ fn ingest_route_stmts<'pr>(
             if let Some(block_node) = call.block() {
                 if let Some(block) = block_node.as_block_node() {
                     if let Some(inner_body) = block.body() {
-                        let mut inner = cx.with_mount_scope(cx.mount_scope_depth.get() + 1, || {
+                        let mask = (method == "constraints").then(|| call.arguments().map_or(Some(IndexMap::new()), |a| {
+                            let plain = a.arguments().iter().all(|arg| arg.as_keyword_hash_node().map(|h| h.elements().iter().collect::<Vec<_>>()).or_else(|| arg.as_hash_node().map(|h| h.elements().iter().collect())).is_some_and(|els| els.iter().all(|el| el.as_assoc_node().and_then(|x| symbol_value(&x.key())).is_some())));
+                            plain.then(|| block_constraints_hash(&a, file).ok().unwrap_or_default().into_iter().map(|(k, v)| (k, Some(v))).collect())
+                        })).unwrap_or_else(|| Some(IndexMap::new()));
+                        let mut inner = cx.push_scope_constraints(true, mask, || cx.with_mount_scope(cx.mount_scope_depth.get() + 1, || {
                             ingest_route_body(inner_body, file, parent, cx)
-                        })?;
+                        }))?;
                         let scope = match method.as_str() {
                             "member" => Some(ResourceScope::Member),
                             "collection" => Some(ResourceScope::Collection),
@@ -3140,7 +3175,7 @@ fn ingest_namespace_route(
             }
         }
     }
-    let entries = block_entries(call, file, None, cx)?;
+    let entries = cx.with_scope_constraints(None, || block_entries(call, file, None, cx))?;
     Ok(RouteSpec::Scope {
         path,
         module,
@@ -3158,6 +3193,14 @@ fn ingest_namespace_route(
 /// `scope <path> [, path:, module:, as:] do … end` — each facet
 /// independent. A positional symbol/string is the path segment
 /// (`scope :v1_alpha, as: :v1_alpha, module: :v1`).
+/// Read one `scope` segment requirement only when the route matcher compiles it unconditionally; otherwise drop it as main does.
+fn read_scope_constraint(el: ruby_prism::Node<'_>, key: &Symbol, file: &str) -> Option<String> {
+    let rx = read_param_regex_constraints(std::iter::once(el), file, "scope").ok()?.shift_remove(key)?;
+    let ok = crate::lower::routes::digit_class_regex(&rx)
+        || (crate::lower::segment_pattern::dot_span(&rx).is_none() && crate::lower::segment_pattern::compile(&rx).is_some());
+    ok.then_some(rx)
+}
+
 fn ingest_scope_route(
     call: &ruby_prism::CallNode<'_>,
     file: &str,
@@ -3168,13 +3211,17 @@ fn ingest_scope_route(
     let mut as_prefix: Option<String> = None;
     let mut defaults: IndexMap<Symbol, (String, Span)> = IndexMap::new();
     let mut controller: Option<String> = None;
+    let mut frame: IndexMap<Symbol, Option<String>> = IndexMap::new();
+    let mut seen_keys: HashSet<String> = HashSet::default();
+    let mut mask_all = false;
     let guard = request_guard(call, file)?;
     if let Some(args) = call.arguments() {
-        for arg in args.arguments().iter() {
-            let Some(kh) = arg.as_keyword_hash_node() else { continue };
+        for (idx, arg) in args.arguments().iter().enumerate() {
+            let Some(kh) = arg.as_keyword_hash_node() else { if idx > 0 || rname(&arg).is_none() { mask_all = true; } continue; };
             for el in kh.elements().iter() {
-                let Some(assoc) = el.as_assoc_node() else { continue };
-                let Some(key) = symbol_value(&assoc.key()) else { continue };
+                let Some(assoc) = el.as_assoc_node() else { mask_all = true; continue; };
+                let Some(key) = symbol_value(&assoc.key()) else { mask_all = true; continue; };
+                if !seen_keys.insert(key.clone()) { mask_all = true; }
                 let value = assoc.value();
                 note_required_format(call, file, cx, key.as_str(), &value, &mut defaults);
                 let val = rname(&value);
@@ -3206,19 +3253,31 @@ fn ingest_scope_route(
                             }
                         }
                     }
-                    // `constraints:` / `format:` shape the request, not
-                    // the (path, controller, action) triple.
+                    "constraints" => match value.as_hash_node() {
+                        Some(h) => for el in h.elements().iter() {
+                            let Some(k) = el.as_assoc_node().and_then(|a| symbol_value(&a.key())) else { mask_all = true; continue; };
+                            if !matches!(k.as_str(), "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY) && !k.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&k.as_str()) {
+                                let sym = Symbol::from(k.as_str());
+                                frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| read_scope_constraint(el, &sym, file));
+                            }
+                        }
+                        None => mask_all = true,
+                    }
+                    // `format:` stays on `note_required_format`; router/lowering internal keys and other scope options are not segment requirements.
+                    "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "shallow" | "shallow_path" | "shallow_prefix" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
+                    _ if !key.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&key.as_str()) => {
+                        let sym = Symbol::from(key.as_str());
+                        frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| value.as_regular_expression_node().and_then(|_| read_scope_constraint(el, &sym, file)));
+                    }
                     _ => {}
                 }
             }
         }
     }
-    let entries = match controller {
-        Some(controller) => {
-            cx.with_scope_controller(Some(controller), || block_entries(call, file, None, cx))?
-        }
-        None => block_entries(call, file, None, cx)?,
-    };
+    let entries = cx.push_scope_constraints(false, (!mask_all).then_some(frame), || match controller {
+        Some(controller) => cx.with_scope_controller(Some(controller), || block_entries(call, file, None, cx)),
+        None => block_entries(call, file, None, cx),
+    })?;
     let scope = RouteSpec::Scope { path, module, as_prefix, defaults, nest: false, suppress_helpers: false, mount: false, within: ResourceScope::Nested, entries };
     Ok(match guard {
         Some(guard) => RouteSpec::Guarded { guard, entries: vec![scope] },
@@ -3295,7 +3354,7 @@ fn ingest_route_file_include(
     let included = (|| -> IngestResult<Option<RouteSpec>> {
         let drawn = top_level_app_draws(&root);
         if method != "draw" && !drawn.is_empty() {
-            let entries = cx.with_mount_scope(0, || -> IngestResult<Vec<RouteSpec>> {
+            let entries = cx.with_mount_scope(0, || cx.with_scope_constraints(Some(Vec::new()), || -> IngestResult<Vec<RouteSpec>> {
                 let mut entries = Vec::new();
                 for draw_call in &drawn {
                     let Some(block) = draw_call.block().and_then(|b| b.as_block_node()) else {
@@ -3307,7 +3366,7 @@ fn ingest_route_file_include(
                 }
                 entries.extend(ingest_route_stmts(program.statements().body().iter().filter(wrapped_route_set), path, None, cx)?);
                 Ok(entries)
-            })?;
+            }))?;
             cx.hoisted.borrow_mut().extend(entries);
             return Ok(None);
         }
@@ -3434,7 +3493,7 @@ fn ingest_concerns(
             options = eval::value(&arg).unwrap_or(eval::RVal::Hash(Vec::new()));
         }
     }
-    let entries = run_concerns(&names, &options, file, parent, cx)?;
+    let entries = cx.with_scope_constraints(None, || run_concerns(&names, &options, file, parent, cx))?;
     Ok(Some(RouteSpec::Scope {
         path: None,
         module: None,
@@ -4049,6 +4108,7 @@ fn ingest_explicit_route(
     // where Rails serves `/searches/clear` (named `clear_searches`).
     let mut on_scope: Option<ResourceScope> = None;
     let mut constraints: IndexMap<Symbol, String> = IndexMap::new();
+    let mut route_keys: HashSet<Symbol> = HashSet::default();
     let mut action_symbol = false;
     // `get :token, path: "auth-token"`: the URL segment of a symbol verb.
     let mut path_kwarg: Option<String> = None;
@@ -4229,12 +4289,12 @@ fn ingest_explicit_route(
                     }
                     // `get "login" => "static#show", :id => "login"`: Rails' `normalize_defaults` takes every option that is not a Regexp as a default.
                     other if !route_reserved_option(other) && let Some(literal) = route_default_literal(value) => {
+                        route_keys.insert(Symbol::from(other));
                         request_defaults.insert(Symbol::from(other), (literal, super::util::node_span(&el, file)));
                     }
                     other => {
-                        if let Some(v) = string_value(value) {
-                            constraints.insert(Symbol::from(other), v);
-                        }
+                        if value.as_regular_expression_node().is_some() || !route_reserved_option(other) { route_keys.insert(Symbol::from(other)); }
+                        if let Some(v) = string_value(value) { constraints.insert(Symbol::from(other), v); }
                     }
                 }
             }
@@ -4264,6 +4324,7 @@ fn ingest_explicit_route(
     if to.is_none() && controller_kwarg.is_none() {
         controller_kwarg = cx.scope_controller.borrow().clone();
     }
+    if matches!(constant_id_str(&call.name()), "get" | "post" | "put" | "patch" | "delete" | "match") { constraints = cx.apply_scope_constraints(constraints, &route_keys); }
 
     if let Some((location, status, keep_query)) = redirect_target {
         // Served by a synthesized action rather than dropped: the app
@@ -4772,7 +4833,7 @@ fn ingest_resources_route(
     };
     // `concerns:` expands into the same block, so its verbs do not inherit
     // the enclosing `scope controller:` either.
-    let mut nested = cx.with_scope_controller(None, || -> IngestResult<Vec<RouteSpec>> {
+    let mut nested = cx.with_scope_constraints(None, || cx.with_scope_controller(None, || -> IngestResult<Vec<RouteSpec>> {
         let mut nested = block_entries(call, file, Some(block_controller.as_str()), cx)?;
         if !concern_names.is_empty() {
             let none = eval::RVal::Hash(Vec::new());
@@ -4781,7 +4842,7 @@ fn ingest_resources_route(
             })?);
         }
         Ok(nested)
-    })?;
+    }))?;
     // Push the inline `constraints:` kwarg down into every `member do`/
     // `collection do` route and nested resource this call's block
     // flattens to — the same merge an enclosing `constraints(...) do

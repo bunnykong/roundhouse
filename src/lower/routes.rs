@@ -251,7 +251,7 @@ fn with_format_requirement(
 /// optionally `\A…\z` / `^…$` anchored)? Those are the only
 /// constraints the regex-free runtime router can enforce; anything
 /// else keeps the pre-existing dropped-at-lowering behavior.
-fn digit_class_regex(rx: &str) -> bool {
+pub(crate) fn digit_class_regex(rx: &str) -> bool {
     let rx = rx
         .strip_prefix("\\A")
         .or_else(|| rx.strip_prefix('^'))
