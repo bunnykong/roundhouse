@@ -142,10 +142,10 @@ puts "render_to_string body passed"
     assert!(run.stdout.contains("render_to_string body passed"));
 }
 
-/// `render_to_string` with `plain:`, `html:` or a String `xml:` answers its string (html escaped unless safe) and
-/// leaves the response alone, as `body:` does.
+/// `render_to_string` with `plain:` or a String `xml:` answers its string and leaves the response alone, as `body:`
+/// does.
 #[test]
-fn render_to_string_plain_html_and_xml_answer_their_string() {
+fn render_to_string_plain_and_xml_answer_their_string() {
     let run = emit_and_run::real_blog()
         .edit(
             "config/routes.rb",
@@ -157,9 +157,8 @@ fn render_to_string_plain_html_and_xml_answer_their_string() {
             r##"class GadgetsController < ApplicationController
   def strings
     plain = render_to_string(plain: "p")
-    html = render_to_string(html: "<b>")
     xml = render_to_string(xml: "<root/>")
-    render plain: "#{plain}|#{html}|#{xml}", status: 201
+    render plain: "#{plain}|#{xml}", status: 201
   end
 end
 "##,
@@ -167,7 +166,7 @@ end
         .run_ruby(
             r##"
 status, headers, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/gadgets/strings", "QUERY_STRING" => "", "HTTP_HOST" => "localhost", "rack.input" => StringIO.new(""))
-raise "#{status} #{headers.inspect} #{body.inspect}" unless status == 201 && body.join == "p|&lt;b&gt;|<root/>"
+raise "#{status} #{headers.inspect} #{body.inspect}" unless status == 201 && body.join == "p|<root/>"
 puts "render_to_string strings passed"
 "##,
         );

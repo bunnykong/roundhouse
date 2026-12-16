@@ -535,6 +535,20 @@ pub(super) fn rewrite_render_to_views(
                             // (every /u visit) and, had it not raised, a
                             // body escaped that Rails leaves alone.
                             "html" => {
+                                // Not answered as a string: Rails hands back an html-safe buffer, and no runtime
+                                // marker carries that past a local, so a later `render html:` would escape it again.
+                                if to_string {
+                                    let mut d = crate::lower::residue_diagnostic(
+                                        "controller_render",
+                                        "render_to_string_html",
+                                        k.span,
+                                        "html_safe_string_not_modelled",
+                                        "`render_to_string html:` is not lowered: its html-safe result has no runtime marker to carry".into(),
+                                    );
+                                    d.severity = crate::diagnostic::Severity::Error;
+                                    crate::emit::diagnostics::push(d);
+                                    return None;
+                                }
                                 let safe = unwrap_html_safe(v);
                                 let expr = safe.unwrap_or_else(|| html_escape_call(v));
                                 body = Some((expr, None))
@@ -719,8 +733,8 @@ pub(super) fn rewrite_render_to_views(
                         let Some((body_expr, tagged_content_type)) = body else { return None };
                         // `render_to_string(body: x)` is `x`: Rails sends
                         // a body as it is and leaves the response alone.
-                        // Not only `body:`: `plain:`, `html:` (escaped unless safe) and a String `xml:` answer their
-                        // string the same way, where `render(…)` would set the response and hand back nil.
+                        // Not only `body:`: `plain:` and a String `xml:` answer their string the same way, where
+                        // `render(…)` would set the response and hand back nil.
                         if to_string {
                             // Rails applies `status:` and the other options
                             // to the response even here, which the bare
