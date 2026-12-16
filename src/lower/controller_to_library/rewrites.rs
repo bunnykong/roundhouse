@@ -719,7 +719,9 @@ pub(super) fn rewrite_render_to_views(
                         let Some((body_expr, tagged_content_type)) = body else { return None };
                         // `render_to_string(body: x)` is `x`: Rails sends
                         // a body as it is and leaves the response alone.
-                        if to_string && body_wins {
+                        // Not only `body:`: `plain:`, `html:` (escaped unless safe) and a String `xml:` answer their
+                        // string the same way, where `render(…)` would set the response and hand back nil.
+                        if to_string {
                             // Rails applies `status:` and the other options
                             // to the response even here, which the bare
                             // body does not say: only a body with no other
