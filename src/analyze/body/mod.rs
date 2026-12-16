@@ -4906,12 +4906,15 @@ impl<'a> BodyTyper<'a> {
                         last = unknown();
                     }
                     // Not stripped where a loop reads and writes it: a read there sees an earlier iteration's `Untyped` write.
-                    let looped_read = match &*exprs[i].node {
-                        ExprNode::Assign { target: LValue::Ivar { name } | LValue::Var { name, .. }, .. } => {
-                            exprs[i + 1..].iter().any(|later| read_in_repeated(later, name))
+                    // Every target of a chain (`a = b = []`), not the outer one alone.
+                    let mut looped_read = false;
+                    let mut link = &exprs[i];
+                    while let ExprNode::Assign { target, value } = &*link.node {
+                        if let LValue::Ivar { name } | LValue::Var { name, .. } = target {
+                            looped_read |= exprs[i + 1..].iter().any(|later| read_in_repeated(later, name));
                         }
-                        _ => false,
-                    };
+                        link = value;
+                    }
                     let e = &mut exprs[i];
                     // Not restarted from the bare seed: the writes in a block refine it only after the reads this pass makes.
                     if let Some(value) = seed_literal(e)
