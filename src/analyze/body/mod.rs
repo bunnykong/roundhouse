@@ -4914,13 +4914,14 @@ impl<'a> BodyTyper<'a> {
                     };
                     let e = &mut exprs[i];
                     // Not restarted from the bare seed: the writes in a block refine it only after the reads this pass makes.
-                    if let ExprNode::Assign { value, .. } = &*e.node
+                    if let Some(value) = seed_literal(e)
                         && value.decisions & crate::expr::REFINED_EMPTY_SEED != 0
                         && matches!(&*value.node, ExprNode::Hash { entries, .. } if entries.is_empty())
                             | matches!(&*value.node, ExprNode::Array { elements, .. } if elements.is_empty())
                         && let Some(t) = &e.ty
                     {
-                        e.ty = Some(without_unknown_arms(t, !looped_read));
+                        let t = without_unknown_arms(t, !looped_read);
+                        restamp_seed_links(e, &t, false);
                     }
                     if let ExprNode::Assign { .. } = &*e.node {
                         let mut targets: Vec<(bool, Symbol)> = Vec::new();
@@ -5201,12 +5202,7 @@ impl<'a> BodyTyper<'a> {
                             };
                             if let Some(&si) = hash_seed_idx.get(&(is_ivar, name)) {
                                 if !nilable {
-                                    let seed = &mut exprs[si];
-                                    if let ExprNode::Assign { value, .. } = &mut *seed.node {
-                                        value.ty = Some(refined.clone());
-                                        value.decisions |= crate::expr::REFINED_EMPTY_SEED;
-                                    }
-                                    seed.ty = Some(refined);
+                                    restamp_seed_links(&mut exprs[si], &refined, true);
                                 }
                             }
                         }
@@ -5233,12 +5229,7 @@ impl<'a> BodyTyper<'a> {
                             // `strings.Join` over it. Each subsequent
                             // push re-stamps with the widened union.
                             if let Some(&si) = array_seed_idx.get(&(is_ivar, name)) {
-                                let seed = &mut exprs[si];
-                                if let ExprNode::Assign { value, .. } = &mut *seed.node {
-                                    value.ty = Some(refined.clone());
-                                    value.decisions |= crate::expr::REFINED_EMPTY_SEED;
-                                }
-                                seed.ty = Some(refined);
+                                restamp_seed_links(&mut exprs[si], &refined, true);
                             }
                         }
                     }
@@ -9874,4 +9865,30 @@ fn multi_json_dump_refusal(
             ty.map_or("untyped".to_string(), crate::rbs::print_ty)
         ),
     })
+}
+
+fn seed_literal(e: &Expr) -> Option<&Expr> {
+    let ExprNode::Assign { value, .. } = &*e.node else { return None };
+    let mut value = value;
+    while let ExprNode::Assign { value: inner, .. } = &*value.node {
+        value = inner;
+    }
+    Some(value)
+}
+
+// Not the statement and its direct child alone: in `a = b = []` that child is `b = []`, and the literal kept its bare type.
+fn restamp_seed_links(seed: &mut Expr, ty: &Ty, literal: bool) {
+    seed.ty = Some(ty.clone());
+    let mut link = seed;
+    while let ExprNode::Assign { value, .. } = &mut *link.node {
+        let is_literal = !matches!(&*value.node, ExprNode::Assign { .. });
+        if is_literal && !literal {
+            break;
+        }
+        value.ty = Some(ty.clone());
+        if is_literal {
+            value.decisions |= crate::expr::REFINED_EMPTY_SEED;
+        }
+        link = value;
+    }
 }
